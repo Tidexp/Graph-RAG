@@ -1,0 +1,340 @@
+PERFORMANCE ISSUES - FILE UPLOAD SLOWDOWN ANALYSIS
+
+=== BOTTLENECK #1: Sequential Chunk Processing (CRITICAL) ===
+Location: app/api/rag/embed/route.ts, line 285-301
+Severity: HIGH - Blocks API response
+
+Current flow:
+for (const chunk of storedChunks) {
+  const triplets = await extractTriplets(chunk.content);
+  const { entityCount, relationCount } = await extractAndStoreGraphData(...);
+}
+
+Problem:
+- Xử lý từng chunk TỰA (sequential), không song song
+- Nếu 20 chunk × 3-4 giây/chunk = 60-80 giây
+- API bị block trong toàn bộ thời gian này
+- User phải chờ tất cả xong mới nhận response
+
+Tác động:
+- Với 20 chunk: ~60s wait
+- Với 50 chunk: ~150s wait  
+- Request timeout nếu > 30s (Next.js limit)
+
+Fix ngay: Dùng Promise.all()
+const promises = storedChunks.map(chunk => 
+  extractAndStoreGraphData(...)
+);
+await Promise.all(promises);
+Giảm ~80% thời gian (10s → 2s cho 20 chunk)
+
+---
+
+=== BOTTLENECK #2: Sequential extractTriplets + extractEntities ===
+Location: lib/rag/graph.ts
+Severity: MEDIUM
+
+Current flow trong một chunk:
+const { entities } = await extractEntities(text);  ⏳ 2s
+// ... xử lý tripletEntities
+const { entityIds } = await storeGraphEntitiesAndRelations(...);  ⏳ 1s
+
+Trong extractAndStoreGraphData line 609:
+const { entities: extractedEntities } = await extractEntities(text);
+// Rồi mới bắt đầu xử lý triplets
+
+Problem:
+- extractEntities (Hugging Face NER) và extractTriplets (Gemini LLM) 
+  là độc lập, không phụ thuộc lẫn nhau, nhưng chạy tuần tự
+- Tổng thời gian = 2s (NER) + 3s (LLM) + 1s (DB) = 6s/chunk
+
+Fix: Chạy extractEntities + extractTriplets song song
+const [{ entities }, triplets] = await Promise.all([
+  extractEntities(text),
+  extractTriplets(text),
+]);
+Giảm xuống = max(2s, 3s) + 1s = 4s/chunk
+Tiết kiệm 33%
+
+---
+
+=== BOTTLENECK #3: Multiple Database Queries per Chunk ===
+Location: app/api/rag/embed/route.ts, line 281 + lib/rag/db.ts
+Severity: MEDIUM
+
+Current flow:
+1. storeDocumentChunks() - insert chunks (line 192)
+2. getSourceChunks() - query lại chunks (line 281)
+3. Với mỗi chunk:
+   - extractTriplets (không hit DB)
+   - extractAndStoreGraphData gọi:
+     a) extractEntities (không hit DB)
+     b) storeGraphEntitiesAndRelations() gọi:
+        i) db.insert(graphEntity)
+        ii) db.select().from(graphEntity) (query lại!)
+        iii) db.insert(graphRelation) multiple times
+
+Problem:
+- Sau mỗi entity insert, cần query lại để lấy ID
+- Trong storeGraphEntitiesAndRelations (line 342-350):
+  const entitiesInDb = await db.select().from(graphEntity)
+    .where(and(eq(graphEntity.sourceId, sourceId), inArray(...)))
+  → N+1 query pattern
+
+- Nếu 20 chunk × 3 query/chunk = 60 DB queries
+- Round-trip latency: 60ms × 60 = 3.6 giây chỉ cho DB I/O
+
+Fix:
+- Dùng RETURNING clause:
+  const inserted = await db.insert(graphEntity).values(...).returning();
+  Tránh query lại
+- Batch entity insert trước, rồi mới batch relation insert
+- Pool connection để reuse
+
+---
+
+=== BOTTLENECK #4: N+1 Query in storeGraphEntitiesAndRelations ===
+Location: lib/rag/db.ts, line 342-350, 476-484
+Severity: MEDIUM
+
+Current flow:
+1. Insert entity batch
+2. Query lại ALL entities của source (line 342-350)
+3. Nếu missing entity, insert lại (line 462-472)
+4. Query lại entities (line 476-484)
+5. Build entityMap từ kết quả
+
+Problem:
+- Line 342: Query ALL entities của source (có thể 100+ từ trước)
+- Không filter by chunkId, lấy cả entities của các chunk khác
+- Nếu source có 100 entities, mỗi chunk query lại 100 rows
+- 20 chunk → 20 × 100 rows = 2000 row transfers (chỉ cần 10-20 từ chunk này)
+
+Fix:
+- Filter by chunkId nếu có:
+  const entitiesInDb = await db.select()
+    .from(graphEntity)
+    .where(and(
+      eq(graphEntity.sourceId, sourceId),
+      eq(graphEntity.chunkId, chunkId),  // ← Add this
+      inArray(graphEntity.label, labels)
+    ));
+
+---
+
+=== BOTTLENECK #5: Co-occurrence Relationship O(n²) Complexity ===
+Location: lib/rag/db.ts, line 531-555
+Severity: MEDIUM for large graphs
+
+Current flow:
+for (let i = 0; i < entityIds.length; i++) {
+  for (let j = i + 1; j < entityIds.length; j++) {
+    relationRows.push({
+      sourceId,
+      fromEntityId: fromId,
+      toEntityId: toId,
+      relationType: 'co_occurs',
+      ...
+    });
+  }
+}
+
+Problem:
+- Nếu một chunk có 50 entities:
+  Số co-occurrence pairs = 50 × 49 / 2 = 1225 relations
+- Nếu 20 chunk × avg 30 entities/chunk:
+  Tổng co-occurrence = 20 × (30 × 29 / 2) = 8700 relations
+- Mỗi relation phải insert + upsert
+- 8700 relation inserts = 2-3 giây thêm
+
+Fix:
+- Giới hạn entity/chunk: max 20 entities, bỏ qua co-occurrence nếu > 20
+- Hoặc dùng probabilistic: random sampling 50% entities
+- Hoặc disable co-occurrence cho large chunks
+
+---
+
+=== BOTTLENECK #6: Hugging Face NER API Overhead ===
+Location: lib/rag/graph.ts, line 410-414
+Severity: HIGH - External API call
+
+Current:
+const result = await hf.tokenClassification({
+  model: NER_MODEL,
+  inputs: cleaned,
+});
+
+Problem:
+- Hugging Face API call = 0.5-2 giây/request
+- Cold start (model không load) = 2-5 giây
+- Rate limit: ~10 req/sec trên free tier
+- Nếu 20 chunk xử lý song song → trigger rate limit
+
+Impact:
+- 20 chunk × 2s = 40s chỉ cho NER
+- Nếu rate limit hit → retry delay, tổng cộng 60s+
+
+Fix:
+- Batch NER: Gửi multiple chunks cùng lúc nếu API hỗ trợ
+- Cache NER results: Nếu text tương tự, reuse embeddings
+- Fallback heuristic nếu NER slow: Dùng technical term extraction thay vì chờ NER
+
+---
+
+=== BOTTLENECK #7: Gemini LLM API Overhead ===
+Location: lib/rag/graph.ts, line 543-547
+Severity: HIGH - External API call
+
+Current:
+const result = await generateText({
+  model: myProvider.languageModel('gemini-2.0-flash-lite'),
+  prompt,
+  temperature: 0.3,
+});
+
+Problem:
+- Gemini API call = 1-3 giây/request
+- Sequential với extractEntities (không parallelized)
+- Nếu triplet extraction fail → 3s timeout
+
+Impact:
+- 20 chunk × 3s = 60s chỉ cho triplet extraction
+- Total upload time: 100s+
+
+Fix:
+- Parallelized: const [entities, triplets] = await Promise.all([extractEntities, extractTriplets])
+- Timeout shorter: 5s timeout, fallback to empty triplets
+- Batch triplet extraction: Gửi multiple chunks trong 1 request
+
+---
+
+=== BOTTLENECK #8: Batch Size Too Small for Relation Insert ===
+Location: lib/rag/db.ts, line 559-579
+Severity: LOW - Minor overhead
+
+Current:
+const BATCH_SIZE = 50;
+for (let i = 0; i < relationRows.length; i += BATCH_SIZE) {
+  const batch = relationRows.slice(i, i + BATCH_SIZE);
+  await db.insert(graphRelation).values(batch).onConflictDoUpdate(...);
+}
+
+Problem:
+- Batch size 50 có thể quá nhỏ
+- Mỗi batch = 1 round-trip tới DB
+- Nếu 8700 relations → 174 batch inserts = 174 × 50ms = 8.7s
+
+Fix:
+- Tăng BATCH_SIZE lên 200-500
+- Hoặc parallel batch insert với concurrency 5
+
+---
+
+=== BOTTLENECK #9: Source Metadata Detection gọi LLM ===
+Location: app/api/rag/embed/route.ts, line 218-224
+Severity: MEDIUM
+
+Current:
+const sourceMetadata = await autoDetectSourceMetadata({
+  sourceUrl: sourceRecord.sourceUrl,
+  title: sourceRecord.title,
+  contentPreview: sourceRecord.content?.slice(0, 1000),
+  metadata: sourceRecord.metadata as Record<string, any> | undefined,
+  useGeminiAssessment: true,  // ← Calls Gemini!
+});
+
+Problem:
+- Gọi Gemini để assess source reliability
+- 2-3 giây thêm trước khi bắt đầu chunk processing
+- Nếu fail, vẫn tiếp tục (non-fatal) nhưng delay vẫn có
+
+Fix:
+- useGeminiAssessment: false nếu source đã có metadata
+- Move sang background queue
+
+---
+
+=== BOTTLENECK #10: Topic Similarity Detection ===
+Location: app/api/rag/embed/route.ts, line 243-265
+Severity: MEDIUM
+
+Current:
+const sameTopicSources = await findSameTopicSources(
+  sourceRecord.title,
+  allUserSources.map(...)
+);
+
+Problem:
+- Gọi Gemini để tìm same-topic sources
+- 2-3 giây thêm
+- Chạy trước khi chunk processing
+
+Impact:
+- Delay 5-8s trước khi bắt đầu graph extraction
+
+Fix:
+- Move sang background
+- Cache topic detection kết quả
+
+---
+
+=== SUMMARY: Thời gian breakdown hiện tại ===
+
+Upload file 20 chunk (~50KB/chunk):
+
+1. Embedding generation (parallel batch): 3-5s
+2. Source metadata detection: 2-3s (calls Gemini)
+3. Topic similarity: 2-3s (calls Gemini)
+4. Graph extraction (SEQUENTIAL chunks):
+   - extractTriplets: 20 × 3s = 60s
+   - extractEntities: 20 × 2s = 40s
+   - DB insert: 20 × 1s = 20s
+   - Co-occurrence: 2-3s
+   - DB queries: 3-5s
+   SUBTOTAL: ~125-130s
+5. Total overhead: ~135-145 seconds
+
+IDEAL TIME with fixes:
+1. Embedding: 3-5s (parallel)
+2. Source metadata: move to background (0s)
+3. Topic similarity: move to background (0s)
+4. Graph extraction (PARALLEL chunks with 4 workers):
+   - extractTriplets + extractEntities (parallel): max(2s, 3s) = 3s
+   - DB insert (batch 200): 2s
+   - Co-occurrence: 0.5s
+   - DB queries: 0.5s
+   - Total per 4 chunks: ~6s
+   - 20 chunks / 4 workers: 5 rounds × 6s = 30s
+   SUBTOTAL: ~35-40s
+5. Total target: ~40-50 seconds
+
+IMPROVEMENT: 135s → 45s = 3x faster
+
+---
+
+=== QUICK WINS (Implement Now) ===
+
+1. Promise.all() for chunks: -60s
+2. Promise.all() for extractEntities + extractTriplets: -20s
+3. Add chunkId filter in getSourceChunks query: -10s
+4. Increase relation batch size to 200: -3s
+5. Disable Gemini for metadata/topic if already cached: -8s
+
+Total possible gain: -101s (75% improvement)
+
+---
+
+=== MEDIUM TERM (1-2 days) ===
+
+1. Queue + worker para chunk processing: -80s
+2. Better error handling (fallback fast): -5s
+3. Connection pooling: -5s
+
+---
+
+=== LONG TERM (Week+) ===
+
+1. Cache embeddings/NER results
+2. Model quantization (smaller model)
+3. Custom local NER instead of API call
+4. Redis for intermediate results
