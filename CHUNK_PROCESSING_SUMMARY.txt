@@ -1,0 +1,96 @@
+CHUNK PROCESSING SUMMARY - Graph-RAG
+
+1. Nguồn dữ liệu chunk
+- Ở API route app/api/rag/embed/route.ts, sau khi upload/source được xử lý, hệ thống lấy toàn bộ chunk của source bằng:
+  const storedChunks = await getSourceChunks(sourceId);
+- Mỗi chunk có dạng: content, chunkId, sourceId, metadata, và được lưu trong PostgreSQL table "DocumentChunk".
+
+2. Vòng lặp xử lý chunk hiện tại
+- Hệ thống duyệt từng chunk theo thứ tự tuần tự bằng vòng lặp:
+  for (const chunk of storedChunks) {
+    ...
+  }
+- Đây là xử lý sequential, không chạy song song trên nhiều chunk.
+
+3. Mỗi chunk xử lý như thế nào
+- Với từng chunk, hệ thống thực hiện:
+  a) Tạo triplets từ nội dung chunk:
+     const triplets = await extractTriplets((chunk as any).content);
+  b) Gọi extractAndStoreGraphData() để trích xuất entity và lưu graph:
+     const { entityCount, relationCount } = await extractAndStoreGraphData({
+       sourceId,
+       chunkId: (chunk as any).id,
+       text: (chunk as any).content,
+       triplets,
+       sourceMetadata,
+       version,
+       isLatestVersion,
+     });
+  c) Tăng tổng số entity/relation:
+     totalEntities += entityCount;
+     totalRelations += relationCount;
+
+4. Xử lý bên trong extractAndStoreGraphData
+- Hàm này nằm ở lib/rag/graph.ts.
+- Là một pipeline tuần tự trong một chunk:
+  a) const { entities: extractedEntities } = await extractEntities(text);
+  b) Nếu có triplets, lặp qua từng triplet để bổ sung entity còn thiếu:
+     for (const triplet of triplets) { ... }
+  c) Sau đó merge entities:
+     const mergedEntities = [...extractedEntities, ...tripletEntities];
+  d) Gọi storeGraphEntitiesAndRelations() để lưu entity + relation vào DB.
+
+5. Bên trong extractEntities
+- Tạo kết quả entity từ text bằng:
+  - sanitize text
+  - extractTechnicalTerms() để lấy các thuật ngữ kỹ thuật từ regex
+  - gọi Hugging Face NER model: hf.tokenClassification({ model: 'dslim/bert-base-NER', inputs: cleaned })
+  - mergeTokens() để ghép token lại thành entity
+  - filter loại nhiễu bằng isValidEntity()
+- Tất cả phần này chạy tuần tự trong một async function.
+
+6. Bên trong extractTriplets
+- Hàm này tạo ra danh sách triplet từ text bằng AI model Gemini:
+  const result = await generateText({
+    model: myProvider.languageModel('gemini-2.0-flash-lite'),
+    prompt,
+    temperature: 0.3,
+  });
+- Sau đó parse JSON, filter, map từng triplet.
+- Mỗi bước chờ kết quả trước rồi mới chạy bước tiếp theo.
+
+7. Bên trong storeGraphEntitiesAndRelations
+- Tạo entity rows, insert vào table "GraphEntity"
+- Tìm entity ID từ label
+- Tạo relation rows từ triplets
+- Với co-occurs, vòng lặp tạo các cặp quan hệ:
+  for (let i = 0; i < entityIds.length; i++) {
+    for (let j = i + 1; j < entityIds.length; j++) {
+      ...
+    }
+  }
+- Insert relation rows theo batch với size 50.
+
+8. Kết luận hiện trạng
+- Chunk processing hiện tại là sequential: chunk-to-chunk và trong từng chunk cũng sequential.
+- Không có parallelism ở mức chunk, cũng không có queue worker background đang xử lý đồng thời.
+- Điều này gây ra thời gian xử lý dài khi số chunk lớn.
+- Cách tối ưu hiện tại nếu muốn tăng tốc:
+  * Dùng Promise.all cho nhiều chunk độc lập
+  * Dùng Promise.all cho extractEntities + extractTriplets trong cùng một chunk
+  * Dùng Redis queue + worker để tách API request khỏi xử lý background
+  * Dùng concurrency giới hạn để tránh rate limit của AI API và DB contention
+
+9. Ví dụ mô tả thực tế
+- Nếu source có 20 chunk, mỗi chunk mất 2-4 giây, hệ thống hiện tại sẽ chạy khoảng:
+  20 * 3 giây ≈ 60 giây
+- Nếu đổi sang parallel 4 worker, khoảng thời gian có thể giảm xuống còn khoảng:
+  20 * 3 / 4 ≈ 15 giây (tùy rate limit và DB)
+
+10. Tóm tắt ngắn
+- Chunk hiện tại: tuần tự
+- Trong mỗi chunk: tuần tự
+- Không queue
+- Không async ingestion background
+- Cần parallelism và queue nếu muốn tăng performance
+
